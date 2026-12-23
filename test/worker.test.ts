@@ -2755,4 +2755,208 @@ describe("Gemini GitHub MCP proxy", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("exposes maxOutputChars in /health and honors MCP_MAX_OUTPUT_CHARS=96000", async () => {
+    const res = await call("/health", {}, { MCP_MAX_OUTPUT_CHARS: "96000" } as Partial<TestEnv>);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ maxOutputChars: 96000 });
+
+    const fiftyK = "X".repeat(50_000);
+    const normalized = normalizeGitHubMcpContent(
+      { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: fiftyK }] } },
+      { maxOutputChars: 96_000 },
+    ) as { result: { content: Array<{ text: string }> } };
+    expect(normalized.result.content[0].text).toBe(fiftyK);
+    expect(normalized.result.content[0].text).not.toContain("output truncated");
+  });
+
+  it("falls back to GitHub Actions runs/jobs only when get_check_runs returns 403", async () => {
+    const { clientId, clientSecret } = await registerClient();
+    const verifier = "test-verifier-check-runs-fallback-12345";
+    const code = await authorizeCode(clientId, verifier);
+    const token = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: verifier,
+        client_id: clientId,
+        client_secret: clientSecret,
+      }),
+    });
+    const accessToken = ((await token.json()) as { access_token: string }).access_token;
+
+    let scenario: "ok200" | "err403_json" | "err403_sse" | "err403_actions403" = "ok200";
+    const sha = "a".repeat(40);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "https://example.invalid/mcp/") {
+        if (scenario === "ok200") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                isError: false,
+                content: [{ type: "text", text: JSON.stringify({ check_runs: [{ name: "CodeRabbit", status: "completed", conclusion: "success" }] }) }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (scenario === "err403_sse") {
+          const payload = JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: "failed to get check runs: GET https://api.github.com/repos/o/r/commits/x/check-runs: 403 Resource not accessible by personal access token []" }],
+            },
+          });
+          return new Response(`event: message\ndata: ${payload}\n\n`, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: "failed to get check runs: 403 Resource not accessible by personal access token" }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/pulls/12")) {
+        return new Response(JSON.stringify({ number: 12, head: { sha } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/actions/runs?head_sha=")) {
+        if (scenario === "err403_actions403") {
+          return new Response(JSON.stringify({ message: "Forbidden" }), {
+            status: 403,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            workflow_runs: [
+              { id: 101, name: "CI", run_attempt: 1, event: "pull_request", status: "completed", conclusion: "success", html_url: "https://github.com/o/r/actions/runs/101" },
+              { id: 102, name: "Lint", run_attempt: 1, event: "pull_request", status: "queued", conclusion: null, run_started_at: "2026-12-24T00:00:00Z", updated_at: "2026-12-24T00:00:05Z", html_url: "https://github.com/o/r/actions/runs/102" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/actions/runs/101/jobs")) {
+        return new Response(
+          JSON.stringify({
+            jobs: [
+              { id: 501, name: "build-and-test", status: "completed", conclusion: "success", started_at: "2026-12-24T00:00:00Z", completed_at: "2026-12-24T00:01:00Z", html_url: "https://github.com/o/r/actions/runs/101/job/501" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/actions/runs/102/jobs")) {
+        return new Response(JSON.stringify({ jobs: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/pulls/12/files?per_page=100")) {
+        return new Response(JSON.stringify([{ filename: "a.swift", status: "modified", additions: 1, deletions: 0, patch: "+let x = 1" }]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/issues/12/comments") || url.includes("/pulls/12/reviews")) {
+        return new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.includes("/check-runs?per_page=20")) {
+        return new Response(JSON.stringify({ message: "Resource not accessible by personal access token" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const invokeCheckRuns = (id: number) =>
+      call("/mcp", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name: "pull_request_read", arguments: { method: "get_check_runs", owner: "o", repo: "r", pullNumber: 12 } },
+        }),
+      });
+
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      scenario = "ok200";
+      const okRes = (await (await invokeCheckRuns(1)).json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(okRes.result.isError).toBe(false);
+      expect(okRes.result.content[0].text).toContain("CodeRabbit");
+
+      scenario = "err403_json";
+      const fbJson = (await (await invokeCheckRuns(2)).json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(fbJson.result.isError).toBe(false);
+      const parsedJson = JSON.parse(fbJson.result.content[0].text) as { source: string; total_count: number; head_sha: string; check_runs: Array<{ name: string; status: string; conclusion: string | null }> };
+      expect(parsedJson.source).toBe("github_actions_fallback");
+      expect(parsedJson.head_sha).toBe(sha);
+      expect(parsedJson.total_count).toBe(2);
+      expect(parsedJson.check_runs[0]).toMatchObject({ name: "CI / build-and-test", status: "completed", conclusion: "success" });
+      expect(parsedJson.check_runs[1]).toMatchObject({ name: "Lint", status: "queued", conclusion: null });
+
+      scenario = "err403_sse";
+      const fbSse = (await (await invokeCheckRuns(3)).json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(fbSse.result.isError).toBe(false);
+      expect(fbSse.result.content[0].text).toContain('"source": "github_actions_fallback"');
+
+      scenario = "err403_actions403";
+      const preservedErr = (await (await invokeCheckRuns(4)).json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(preservedErr.result.isError).toBe(true);
+      expect(preservedErr.result.content[0].text).toContain("403 Resource not accessible");
+
+      const ctxRes = (await (await call("/mcp/oneshot", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "get_pr_full_context", arguments: { owner: "o", repo: "r", pull_number: 12 } },
+        }),
+      })).json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(ctxRes.result.isError).toBe(false);
+      expect(ctxRes.result.content[0].text).toContain("Checks: (unavailable)");
+
+      scenario = "err403_json";
+      const ctxOk = (await (await call("/mcp/oneshot", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: { name: "get_pr_full_context", arguments: { owner: "o", repo: "r", pull_number: 12 } },
+        }),
+      })).json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(ctxOk.result.isError).toBe(false);
+      expect(ctxOk.result.content[0].text).toContain("(via GitHub Actions fallback; non-Actions check apps omitted)");
+      expect(ctxOk.result.content[0].text).toContain("- CI / build-and-test: completed (success)");
+      expect(ctxOk.result.content[0].text).toContain("- Lint: queued");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

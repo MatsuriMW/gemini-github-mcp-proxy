@@ -46,6 +46,7 @@ import {
 } from "./types";
 import { fetchUpstreamWithResilience } from "./upstream";
 import {
+  handleCheckRunsActionsFallback,
   handlePromptsGet,
   handlePromptsList,
   VIRTUAL_TOOL_DISPATCH,
@@ -98,6 +99,75 @@ function logMcpTelemetry(entry: {
       ms: Math.max(0, Date.now() - entry.startedAt),
     }),
   );
+}
+
+function extractRpcPayloads(bodyText: string, contentType: string): unknown[] {
+  if (!bodyText.trim()) return [];
+  if (contentType.includes("text/event-stream")) {
+    const payloads: unknown[] = [];
+    for (const line of bodyText.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const data = trimmed.slice(5).trim();
+      if (!data || data === "[DONE]") continue;
+      try {
+        payloads.push(JSON.parse(data));
+      } catch {
+        // Ignore malformed SSE event data
+      }
+    }
+    return payloads;
+  }
+  try {
+    return [JSON.parse(bodyText)];
+  } catch {
+    return [];
+  }
+}
+
+export function isCheckRuns403Response(
+  status: number,
+  bodyText: string,
+  contentType: string,
+): boolean {
+  if (status === 403) return true;
+  const payloads = extractRpcPayloads(bodyText, contentType);
+  for (const item of payloads) {
+    if (!isRecord(item)) continue;
+    const errorChunks: string[] = [];
+    if (isRecord(item.error)) {
+      errorChunks.push(JSON.stringify(item.error));
+    }
+    if (isRecord(item.result) && item.result.isError === true) {
+      if (Array.isArray(item.result.content)) {
+        for (const block of item.result.content) {
+          if (isRecord(block) && typeof block.text === "string") {
+            errorChunks.push(block.text);
+          }
+        }
+      } else {
+        errorChunks.push(JSON.stringify(item.result));
+      }
+    }
+    const combined = errorChunks.join("\n");
+    if (
+      /\b403\b/.test(combined) &&
+      /(?:resource not accessible|forbidden|check[- ]?runs|checks)/i.test(combined)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeSseBodyText(
+  bodyText: string,
+  options: NormalizeMcpOptions,
+): string {
+  return bodyText
+    .match(/[^\n]*\n|[^\n]+/g)
+    ?.map((line) => normalizeGitHubMcpSseLine(line, options))
+    .join("") ?? bodyText;
 }
 
 function formatRpcFailureResponse(
@@ -481,7 +551,42 @@ async function proxyMcp(
 
   const contentType = upstream.headers.get("content-type")?.toLowerCase() ?? "";
   let body: BodyInit | null = upstream.body;
-  if (upstream.body && contentType.includes("application/json")) {
+  const isGetCheckRuns =
+    toolName === "pull_request_read" &&
+    isRecord(rpcRequest?.params) &&
+    isRecord(rpcRequest.params.arguments) &&
+    rpcRequest.params.arguments.method === "get_check_runs";
+
+  if (upstream.body && isGetCheckRuns) {
+    const rawText = await upstream.text();
+    if (isCheckRuns403Response(upstream.status, rawText, contentType)) {
+      const fallbackResp = await handleCheckRunsActionsFallback(
+        env,
+        rpcRequest!.id,
+        rpcRequest!.params!.arguments as Record<string, unknown>,
+        maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+        effectiveSessionHeaders,
+      );
+      if (fallbackResp) {
+        logMcpTelemetry({
+          traceId,
+          profile: profile.resourcePath,
+          method: rpcMethod,
+          tool: toolName,
+          status: fallbackResp.status,
+          upstreamStatus: upstream.status,
+          healedSession: Boolean(refreshedSessionId),
+          startedAt,
+        });
+        return finish(fallbackResp);
+      }
+    }
+    body = contentType.includes("text/event-stream")
+      ? normalizeSseBodyText(rawText, normalizeOptions)
+      : contentType.includes("application/json")
+        ? normalizeGitHubMcpJson(rawText, normalizeOptions)
+        : rawText;
+  } else if (upstream.body && contentType.includes("application/json")) {
     body = normalizeGitHubMcpJson(await upstream.text(), normalizeOptions);
   } else if (upstream.body && contentType.includes("text/event-stream")) {
     body = normalizeSseStream(upstream.body, normalizeOptions);
@@ -598,6 +703,7 @@ async function healthReport(
     time: new Date().toISOString(),
     profiles: HEALTH_PROFILES,
     annotationMode: env.MCP_ANNOTATION_MODE?.trim().toLowerCase() || "auto",
+    maxOutputChars: resolveMaxOutputChars(env),
     ...(env.UPSTREAM_TOOLSETS?.trim()
       ? { toolsets: env.UPSTREAM_TOOLSETS.trim() }
       : {}),

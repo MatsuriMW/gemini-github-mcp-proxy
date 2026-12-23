@@ -913,7 +913,7 @@ async function handleGetPrFullContext(
   try {
     const [prRes, filesRes, commentsRes, reviewsRes] = await Promise.all([
       fetch(`${base}/pulls/${pullNumber}`, { headers: ghHeaders }),
-      fetch(`${base}/pulls/${pullNumber}/files?per_page=30`, { headers: ghHeaders }),
+      fetch(`${base}/pulls/${pullNumber}/files?per_page=100`, { headers: ghHeaders }),
       fetch(`${base}/issues/${pullNumber}/comments?per_page=15`, { headers: ghHeaders }),
       fetch(`${base}/pulls/${pullNumber}/reviews?per_page=20`, { headers: ghHeaders }),
     ]);
@@ -1021,6 +1021,21 @@ async function handleGetPrFullContext(
                 )
                 .join("\n")
             : "Checks: none";
+      } else if (checksRes.status === 403) {
+        await checksRes.body?.cancel();
+        const fallback = await fetchActionsRunsAsCheckRuns(base, headSha, ghHeaders);
+        if (fallback.ok) {
+          checksSummary =
+            fallback.checkRuns.length > 0
+              ? [
+                  "(via GitHub Actions fallback; non-Actions check apps omitted)",
+                  ...fallback.checkRuns.map(
+                    (run) =>
+                      `- ${String(run.name ?? "check")}: ${String(run.status ?? "")}${run.conclusion ? ` (${String(run.conclusion)})` : ""}`,
+                  ),
+                ].join("\n")
+              : "Checks: none (via GitHub Actions fallback)";
+        }
       } else {
         await checksRes.body?.cancel();
       }
@@ -1030,7 +1045,7 @@ async function handleGetPrFullContext(
       .map((file) => {
         const patch =
           typeof file.patch === "string"
-            ? truncateToolOutputText(file.patch, 1500)
+            ? truncateToolOutputText(file.patch, 4000)
             : "(binary or patch omitted)";
         return `### ${String(file.filename ?? "")} [${String(file.status ?? "")}, +${String(file.additions ?? 0)}/-${String(file.deletions ?? 0)}]\n${patch}`;
       })
@@ -1921,6 +1936,153 @@ async function handleDispatchWorkflow(
       true,
       extraHeaders,
     );
+  }
+}
+
+export type ActionsCheckRunFallbackResult =
+  | {
+      ok: true;
+      headSha: string;
+      checkRuns: Array<Record<string, unknown>>;
+    }
+  | { ok: false; error: string };
+
+/**
+ * Fine-Grained PATs lack `Checks: Read-only`, so private-repo check-runs return 403.
+ * Synthesize a check_runs-compatible summary from GitHub Actions runs/jobs instead.
+ */
+export async function fetchActionsRunsAsCheckRuns(
+  base: string,
+  headSha: string,
+  ghHeaders: Record<string, string>,
+): Promise<ActionsCheckRunFallbackResult> {
+  try {
+    const runsRes = await fetch(
+      `${base}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=20`,
+      { headers: ghHeaders },
+    );
+    if (!runsRes.ok) {
+      return { ok: false, error: await readGitHubErrorDetail(runsRes) };
+    }
+    const runsData = (await runsRes.json()) as {
+      workflow_runs?: Array<Record<string, unknown>>;
+    };
+    const workflowRuns = (runsData.workflow_runs ?? []).slice(0, 10);
+    const perRunEntries = await mapWithConcurrency(workflowRuns, 5, async (run) => {
+      const runId = run.id;
+      const runName = typeof run.name === "string" ? run.name.trim() : "";
+      const runAttempt = run.run_attempt;
+      const event = run.event;
+      let jobs: Array<Record<string, unknown>> = [];
+      if (typeof runId === "number") {
+        const jobsRes = await fetch(`${base}/actions/runs/${runId}/jobs?per_page=50`, {
+          headers: ghHeaders,
+        });
+        if (jobsRes.ok) {
+          const jobsData = (await jobsRes.json()) as {
+            jobs?: Array<Record<string, unknown>>;
+          };
+          jobs = jobsData.jobs ?? [];
+        } else {
+          await jobsRes.body?.cancel();
+        }
+      }
+      if (jobs.length > 0) {
+        return jobs.map((job) => {
+          const jobName = typeof job.name === "string" ? job.name.trim() : "";
+          const name =
+            runName && jobName && !jobName.includes(runName)
+              ? `${runName} / ${jobName}`
+              : jobName || runName || String(job.id ?? "job");
+          return {
+            id: job.id,
+            name,
+            workflow_name: runName || undefined,
+            run_id: runId,
+            run_attempt: runAttempt,
+            event,
+            head_sha: headSha,
+            status: job.status,
+            conclusion: job.conclusion ?? null,
+            started_at: job.started_at ?? null,
+            completed_at: job.completed_at ?? null,
+            html_url: job.html_url ?? run.html_url ?? null,
+          };
+        });
+      }
+      return [
+        {
+          id: runId,
+          name: runName || String(runId ?? "workflow"),
+          workflow_name: runName || undefined,
+          run_id: runId,
+          run_attempt: runAttempt,
+          event,
+          head_sha: headSha,
+          status: run.status,
+          conclusion: run.conclusion ?? null,
+          started_at: run.run_started_at ?? null,
+          completed_at: run.updated_at ?? null,
+          html_url: run.html_url ?? null,
+        },
+      ];
+    });
+    return {
+      ok: true,
+      headSha,
+      checkRuns: perRunEntries.flat(),
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+export async function handleCheckRunsActionsFallback(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  maxOutputChars: number,
+  extraHeaders: Record<string, string>,
+): Promise<Response | null> {
+  const owner = typeof args.owner === "string" ? args.owner.trim() : "";
+  const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+  const pullNumber = parsePositiveInt(args.pullNumber ?? args.pull_number);
+  if (!owner || !repo || pullNumber === undefined) return null;
+
+  const ghHeaders = githubHeaders(env.GITHUB_PAT);
+  const base = repoApiBase(owner, repo);
+  try {
+    const prRes = await fetch(`${base}/pulls/${pullNumber}`, { headers: ghHeaders });
+    if (!prRes.ok) {
+      await prRes.body?.cancel();
+      return null;
+    }
+    const pr = (await prRes.json()) as Record<string, unknown>;
+    const headSha =
+      isRecord(pr.head) && typeof pr.head.sha === "string" ? pr.head.sha : "";
+    if (!headSha) return null;
+
+    const fallback = await fetchActionsRunsAsCheckRuns(base, headSha, ghHeaders);
+    if (!fallback.ok) return null;
+
+    const payload = {
+      total_count: fallback.checkRuns.length,
+      source: "github_actions_fallback",
+      head_sha: headSha,
+      note: "Checks API returned 403 under Fine-Grained PAT; populated from GitHub Actions workflow runs/jobs (Actions: Read-only). External non-Actions check apps are not included.",
+      check_runs: fallback.checkRuns,
+    };
+    return toolJsonResult(
+      rpcId,
+      truncateToolOutputText(JSON.stringify(payload, null, 2), maxOutputChars),
+      false,
+      extraHeaders,
+    );
+  } catch {
+    return null;
   }
 }
 
