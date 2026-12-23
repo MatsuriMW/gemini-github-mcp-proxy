@@ -2959,4 +2959,94 @@ describe("Gemini GitHub MCP proxy", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("deduplicates superseded Actions runs per (workflow_id, event) keeping only the latest run", async () => {
+    const { clientId, clientSecret } = await registerClient();
+    const verifier = "test-verifier-actions-dedup-12345678";
+    const code = await authorizeCode(clientId, verifier);
+    const token = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: verifier,
+        client_id: clientId,
+        client_secret: clientSecret,
+      }),
+    });
+    const accessToken = ((await token.json()) as { access_token: string }).access_token;
+    const sha = "b".repeat(40);
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "https://example.invalid/mcp/") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: "403 Resource not accessible by personal access token" }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/pulls/99")) {
+        return new Response(JSON.stringify({ number: 99, head: { sha } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/actions/runs?head_sha=")) {
+        return new Response(
+          JSON.stringify({
+            workflow_runs: [
+              // Intentionally out of order: older failure before newer success
+              { id: 201, workflow_id: 1, name: "CI", run_number: 10, created_at: "2026-12-24T01:00:00Z", event: "pull_request", status: "completed", conclusion: "failure" },
+              { id: 202, workflow_id: 1, name: "CI", run_number: 11, created_at: "2026-12-24T01:05:00Z", event: "pull_request", status: "completed", conclusion: "success" },
+              { id: 203, workflow_id: 2, name: "Lint", run_number: 5, created_at: "2026-12-24T01:02:00Z", event: "pull_request", status: "completed", conclusion: "success" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/jobs")) {
+        return new Response(JSON.stringify({ jobs: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const res = (await (await call("/mcp", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 99,
+          method: "tools/call",
+          params: { name: "pull_request_read", arguments: { method: "get_check_runs", owner: "o", repo: "r", pullNumber: 99 } },
+        }),
+      })).json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(res.result.isError).toBe(false);
+      const parsed = JSON.parse(res.result.content[0].text) as {
+        source: string;
+        total_count: number;
+        check_runs: Array<{ id: number; name: string; conclusion: string | null }>;
+      };
+      expect(parsed.source).toBe("github_actions_fallback");
+      expect(parsed.total_count).toBe(2);
+      expect(parsed.check_runs.map((r) => ({ id: r.id, name: r.name, conclusion: r.conclusion }))).toEqual([
+        { id: 202, name: "CI", conclusion: "success" },
+        { id: 203, name: "Lint", conclusion: "success" },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

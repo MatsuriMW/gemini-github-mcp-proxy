@@ -1967,7 +1967,20 @@ export async function fetchActionsRunsAsCheckRuns(
     const runsData = (await runsRes.json()) as {
       workflow_runs?: Array<Record<string, unknown>>;
     };
-    const workflowRuns = (runsData.workflow_runs ?? []).slice(0, 10);
+    const sortedRuns = [...(runsData.workflow_runs ?? [])].sort((a, b) => {
+      const numDiff = Number(b.run_number ?? 0) - Number(a.run_number ?? 0);
+      if (numDiff !== 0) return numDiff;
+      return String(b.created_at ?? "").localeCompare(String(a.created_at ?? ""));
+    });
+    const seenWorkflowEvents = new Set<string>();
+    const workflowRuns: Array<Record<string, unknown>> = [];
+    for (const run of sortedRuns) {
+      const wfKey = `${String(run.workflow_id ?? run.name ?? run.id)}::${String(run.event ?? "")}`;
+      if (seenWorkflowEvents.has(wfKey)) continue;
+      seenWorkflowEvents.add(wfKey);
+      workflowRuns.push(run);
+      if (workflowRuns.length >= 10) break;
+    }
     const perRunEntries = await mapWithConcurrency(workflowRuns, 5, async (run) => {
       const runId = run.id;
       const runName = typeof run.name === "string" ? run.name.trim() : "";
