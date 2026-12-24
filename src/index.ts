@@ -626,6 +626,56 @@ const HEALTH_PROFILES = [
 
 type HealthCheck = { ok: boolean; detail: string; [key: string]: unknown };
 
+function inspectReviewLoopConfigHealth(env: Env): HealthCheck {
+  const raw = env.REVIEW_LOOP_CONFIG_JSON?.trim();
+  if (!raw) {
+    return {
+      ok: true,
+      configured: false,
+      detail: "not configured (optional)",
+    };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) {
+      return {
+        ok: false,
+        configured: true,
+        detail: "invalid JSON configuration",
+      };
+    }
+    if (isRecord(parsed.profiles)) {
+      const profiles = parsed.profiles;
+      const keys = Object.keys(profiles);
+      if (keys.length === 0 || keys.some((k) => !isRecord(profiles[k]))) {
+        return {
+          ok: false,
+          configured: true,
+          detail: "invalid JSON configuration",
+        };
+      }
+      return {
+        ok: true,
+        configured: true,
+        profileCount: keys.length,
+        detail: `configured (${keys.length} profile${keys.length === 1 ? "" : "s"})`,
+      };
+    }
+    return {
+      ok: true,
+      configured: true,
+      profileCount: 1,
+      detail: "configured (1 profile)",
+    };
+  } catch {
+    return {
+      ok: false,
+      configured: true,
+      detail: "invalid JSON configuration",
+    };
+  }
+}
+
 /** Optional live check: does `GITHUB_PAT` still authenticate against the GitHub API? */
 async function probeGitHubApi(env: Env): Promise<HealthCheck> {
   try {
@@ -690,12 +740,15 @@ async function healthReport(
           ok: false,
           detail: "missing; previously issued access tokens cannot be verified",
         },
+    reviewLoopConfig: inspectReviewLoopConfigHealth(env),
   };
   if (deep && env.GITHUB_PAT) checks.githubApi = await probeGitHubApi(env);
   const requiredFailed = ["githubPat", "adminPin", "signingSecret"].filter(
     (name) => !checks[name].ok,
   );
-  const optionalFailed = checks.githubApi ? !checks.githubApi.ok : false;
+  const optionalFailed =
+    (checks.githubApi ? !checks.githubApi.ok : false) ||
+    !checks.reviewLoopConfig.ok;
   return {
     status: requiredFailed.length > 0 ? "error" : optionalFailed ? "degraded" : "ok",
     service: "gemini-github-mcp-proxy",

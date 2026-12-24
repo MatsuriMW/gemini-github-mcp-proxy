@@ -153,6 +153,62 @@ describe("Gemini GitHub MCP proxy", () => {
     expect(body.checks.signingSecret.ok).toBe(false);
   });
 
+  it("reports reviewLoopConfig health without leaking config contents", async () => {
+    const unsetBody = (await (await call("/healthz")).json()) as {
+      status: string;
+      checks: { reviewLoopConfig: { ok: boolean; configured: boolean } };
+    };
+    expect(unsetBody.status).toBe("ok");
+    expect(unsetBody.checks.reviewLoopConfig).toMatchObject({
+      ok: true,
+      configured: false,
+    });
+
+    const configuredRes = await call(
+      "/healthz",
+      {},
+      {
+        REVIEW_LOOP_CONFIG_JSON: JSON.stringify({
+          default_profile: "alpha",
+          profiles: {
+            alpha: { github_login: "octocat", pr_scopes: ["repo:octocat/secret-a"] },
+            beta: { github_login: "octocat", pr_scopes: ["repo:octocat/secret-b"] },
+          },
+        }),
+      },
+    );
+    const configuredRaw = await configuredRes.text();
+    const configuredBody = JSON.parse(configuredRaw) as {
+      status: string;
+      checks: {
+        reviewLoopConfig: { ok: boolean; configured: boolean; profileCount?: number };
+      };
+    };
+    expect(configuredBody.status).toBe("ok");
+    expect(configuredBody.checks.reviewLoopConfig).toMatchObject({
+      ok: true,
+      configured: true,
+      profileCount: 2,
+    });
+    expect(configuredRaw).not.toContain("octocat");
+    expect(configuredRaw).not.toContain("secret-a");
+    expect(configuredRaw).not.toContain("secret-b");
+    expect(configuredRaw).not.toContain("alpha");
+    expect(configuredRaw).not.toContain("beta");
+
+    const invalidBody = (await (
+      await call("/healthz", {}, { REVIEW_LOOP_CONFIG_JSON: "{broken" })
+    ).json()) as {
+      status: string;
+      checks: { reviewLoopConfig: { ok: boolean; configured: boolean } };
+    };
+    expect(invalidBody.status).toBe("degraded");
+    expect(invalidBody.checks.reviewLoopConfig).toMatchObject({
+      ok: false,
+      configured: true,
+    });
+  });
+
   it("classifies rejected Bearer tokens for clients and logs", async () => {
     const missing = await call("/mcp", { method: "POST" });
     expect(missing.status).toBe(401);
