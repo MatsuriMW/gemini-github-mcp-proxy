@@ -17,6 +17,7 @@ const env = {
 };
 
 type TestEnv = typeof env & {
+  REVIEW_LOOP_CONFIG_JSON?: string;
   AUTHORIZE_RATE_LIMITER?: {
     limit(options: { key: string }): Promise<{ success: boolean }>;
   };
@@ -2270,6 +2271,7 @@ describe("Gemini GitHub MCP proxy", () => {
       "get_failed_ci_summary",
       "get_issue_full_context",
       "get_pr_full_context",
+      "get_review_loop_config",
       "list_branches",
       "list_directory",
       "list_issues",
@@ -2296,6 +2298,7 @@ describe("Gemini GitHub MCP proxy", () => {
       "get_failed_ci_summary",
       "get_issue_full_context",
       "get_pr_full_context",
+      "get_review_loop_config",
       "list_branches",
       "list_directory",
       "list_issues",
@@ -3048,5 +3051,152 @@ describe("Gemini GitHub MCP proxy", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("exposes read-only get_review_loop_config for flat, multi-profile, and unconfigured states", async () => {
+    const { clientId, clientSecret } = await registerClient();
+    const verifier = "test-verifier-review-loop-config-123456";
+    const code = await authorizeCode(clientId, verifier);
+    const token = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: verifier,
+        client_id: clientId,
+        client_secret: clientSecret,
+      }),
+    });
+    const accessToken = ((await token.json()) as { access_token: string }).access_token;
+
+    const invokeConfig = async (
+      overrides: Partial<TestEnv>,
+      args: Record<string, unknown> = {},
+      path = "/mcp/oneshot/readonly",
+    ) => {
+      const res = await call(
+        path,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${accessToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "get_review_loop_config", arguments: args },
+          }),
+        },
+        overrides,
+      );
+      const body = (await res.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      return {
+        isError: body.result.isError,
+        data: JSON.parse(body.result.content[0].text) as Record<string, unknown>,
+      };
+    };
+
+    const listRes = await call("/mcp/oneshot/readonly", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    });
+    const listBody = (await listRes.json()) as {
+      result: { tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }> };
+    };
+    const toolMeta = listBody.result.tools.find((t) => t.name === "get_review_loop_config");
+    expect(toolMeta?.annotations?.readOnlyHint).toBe(true);
+
+    // 1. Unconfigured fallback
+    const unset = await invokeConfig({});
+    expect(unset.isError).toBe(false);
+    expect(unset.data.configured).toBe(false);
+
+    // 2. Malformed JSON
+    const badJson = await invokeConfig({ REVIEW_LOOP_CONFIG_JSON: "{not-json" });
+    expect(badJson.isError).toBe(true);
+    expect(badJson.data.configured).toBe(false);
+
+    const nonObj = await invokeConfig({ REVIEW_LOOP_CONFIG_JSON: '["arr"]' });
+    expect(nonObj.isError).toBe(true);
+    expect(nonObj.data.configured).toBe(false);
+
+    // 3. Flat single-config object
+    const flatRaw = JSON.stringify({
+      github_login: "octocat",
+      targets: ["prs"],
+      pr_scopes: ["repo:octocat/demo-repo"],
+    });
+    const flatDefault = await invokeConfig({ REVIEW_LOOP_CONFIG_JSON: flatRaw });
+    expect(flatDefault.isError).toBe(false);
+    expect(flatDefault.data).toMatchObject({
+      configured: true,
+      profile: "default",
+      available_profiles: ["default"],
+      config: { github_login: "octocat", pr_scopes: ["repo:octocat/demo-repo"] },
+    });
+    const flatUnknown = await invokeConfig(
+      { REVIEW_LOOP_CONFIG_JSON: flatRaw },
+      { profile: "secondary" },
+    );
+    expect(flatUnknown.isError).toBe(true);
+    expect(flatUnknown.data.error).toBe("unknown_profile");
+
+    // 4. Multi-profile sharded config
+    const multiRaw = JSON.stringify({
+      default_profile: "primary",
+      profiles: {
+        primary: {
+          github_login: "octocat",
+          targets: ["prs"],
+          pr_scopes: ["repo:octocat/demo-repo"],
+        },
+        secondary: {
+          github_login: "octocat",
+          targets: ["prs"],
+          pr_scopes: ["repo:octocat/second-repo"],
+        },
+      },
+    });
+    const multiDefault = await invokeConfig({ REVIEW_LOOP_CONFIG_JSON: multiRaw });
+    expect(multiDefault.isError).toBe(false);
+    expect(multiDefault.data).toMatchObject({
+      configured: true,
+      profile: "primary",
+      available_profiles: ["primary", "secondary"],
+      config: { pr_scopes: ["repo:octocat/demo-repo"] },
+    });
+    const multiSecond = await invokeConfig(
+      { REVIEW_LOOP_CONFIG_JSON: multiRaw },
+      { profile: "secondary" },
+    );
+    expect(multiSecond.isError).toBe(false);
+    expect(multiSecond.data).toMatchObject({
+      configured: true,
+      profile: "secondary",
+      config: { pr_scopes: ["repo:octocat/second-repo"] },
+    });
+    const multiMissing = await invokeConfig(
+      { REVIEW_LOOP_CONFIG_JSON: multiRaw },
+      { profile: "missing" },
+    );
+    expect(multiMissing.isError).toBe(true);
+    expect(multiMissing.data.error).toBe("unknown_profile");
+
+    // Reject inherited Object prototype keys
+    const multiProto = await invokeConfig(
+      { REVIEW_LOOP_CONFIG_JSON: multiRaw },
+      { profile: "__proto__" },
+    );
+    expect(multiProto.isError).toBe(true);
+    expect(multiProto.data.error).toBe("unknown_profile");
   });
 });

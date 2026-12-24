@@ -5,6 +5,7 @@ import {
   GET_FAILED_CI_SUMMARY_TOOL,
   GET_ISSUE_FULL_CONTEXT_TOOL,
   GET_PR_FULL_CONTEXT_TOOL,
+  GET_REVIEW_LOOP_CONFIG_TOOL,
   LIST_BRANCHES_TOOL,
   LIST_DIRECTORY_TOOL,
   LIST_ISSUES_TOOL,
@@ -2099,6 +2100,151 @@ export async function handleCheckRunsActionsFallback(
   }
 }
 
+async function handleGetReviewLoopConfig(
+  env: Env,
+  rpcId: string | number | null | undefined,
+  args: Record<string, unknown>,
+  _maxOutputChars: number,
+  extraHeaders: Record<string, string>,
+): Promise<Response> {
+  const raw = env.REVIEW_LOOP_CONFIG_JSON?.trim();
+  if (!raw) {
+    return toolJsonResult(
+      rpcId,
+      JSON.stringify(
+        {
+          configured: false,
+          reason: "REVIEW_LOOP_CONFIG_JSON is not set on this proxy.",
+        },
+        null,
+        2,
+      ),
+      false,
+      extraHeaders,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return toolJsonResult(
+      rpcId,
+      JSON.stringify(
+        {
+          configured: false,
+          reason: "REVIEW_LOOP_CONFIG_JSON is not a valid JSON object.",
+        },
+        null,
+        2,
+      ),
+      true,
+      extraHeaders,
+    );
+  }
+  if (!isRecord(parsed)) {
+    return toolJsonResult(
+      rpcId,
+      JSON.stringify(
+        {
+          configured: false,
+          reason: "REVIEW_LOOP_CONFIG_JSON is not a valid JSON object.",
+        },
+        null,
+        2,
+      ),
+      true,
+      extraHeaders,
+    );
+  }
+
+  const requested =
+    typeof args.profile === "string" && args.profile.trim()
+      ? args.profile.trim()
+      : undefined;
+
+  if (isRecord(parsed.profiles)) {
+    const availableProfiles = Object.keys(parsed.profiles);
+    const defaultProfile =
+      typeof parsed.default_profile === "string" && parsed.default_profile.trim()
+        ? parsed.default_profile.trim()
+        : Object.prototype.hasOwnProperty.call(parsed.profiles, "default")
+          ? "default"
+          : availableProfiles[0];
+    const targetProfile = requested ?? defaultProfile;
+    if (
+      !targetProfile ||
+      !Object.prototype.hasOwnProperty.call(parsed.profiles, targetProfile) ||
+      !isRecord(parsed.profiles[targetProfile])
+    ) {
+      return toolJsonResult(
+        rpcId,
+        JSON.stringify(
+          {
+            configured: true,
+            error: "unknown_profile",
+            requested_profile: targetProfile ?? null,
+            available_profiles: availableProfiles,
+          },
+          null,
+          2,
+        ),
+        true,
+        extraHeaders,
+      );
+    }
+    return toolJsonResult(
+      rpcId,
+      JSON.stringify(
+        {
+          configured: true,
+          profile: targetProfile,
+          available_profiles: availableProfiles,
+          config: parsed.profiles[targetProfile],
+        },
+        null,
+        2,
+      ),
+      false,
+      extraHeaders,
+    );
+  }
+
+  if (requested && requested !== "default") {
+    return toolJsonResult(
+      rpcId,
+      JSON.stringify(
+        {
+          configured: true,
+          error: "unknown_profile",
+          requested_profile: requested,
+          available_profiles: ["default"],
+        },
+        null,
+        2,
+      ),
+      true,
+      extraHeaders,
+    );
+  }
+
+  return toolJsonResult(
+    rpcId,
+    JSON.stringify(
+      {
+        configured: true,
+        profile: "default",
+        available_profiles: ["default"],
+        config: parsed,
+      },
+      null,
+      2,
+    ),
+    false,
+    extraHeaders,
+  );
+}
+
 type VirtualToolEntry = {
   readonlyAllowed: boolean;
   handler: (
@@ -2126,6 +2272,10 @@ export const VIRTUAL_TOOL_DISPATCH: Record<string, VirtualToolEntry> = {
   [GET_PR_FULL_CONTEXT_TOOL.name]: {
     readonlyAllowed: true,
     handler: handleGetPrFullContext,
+  },
+  [GET_REVIEW_LOOP_CONFIG_TOOL.name]: {
+    readonlyAllowed: true,
+    handler: handleGetReviewLoopConfig,
   },
   [LIST_ISSUES_TOOL.name]: {
     readonlyAllowed: true,

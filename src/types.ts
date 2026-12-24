@@ -10,6 +10,7 @@ export interface Env {
   MCP_ANNOTATION_MODE?: string;
   MCP_MAX_OUTPUT_CHARS?: string;
   ALLOWED_REDIRECT_PREFIX?: string;
+  REVIEW_LOOP_CONFIG_JSON?: string;
   AUTHORIZE_RATE_LIMITER?: {
     limit(options: { key: string }): Promise<{ success: boolean }>;
   };

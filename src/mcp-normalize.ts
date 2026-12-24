@@ -464,11 +464,34 @@ export const DISPATCH_WORKFLOW_TOOL = {
   },
 };
 
+export const GET_REVIEW_LOOP_CONFIG_TOOL = {
+  name: "get_review_loop_config",
+  description:
+    "Read-only: return the durable review-loop configuration stored in the proxy environment (for cold-start board rehydration after sandbox recycle). Supports optional profile selection for sharded multi-account patrols.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  inputSchema: {
+    type: "object",
+    properties: {
+      profile: {
+        type: "string",
+        description:
+          "Optional profile name when REVIEW_LOOP_CONFIG_JSON defines multiple named profiles; omit to read the default profile.",
+      },
+    },
+  },
+};
+
 const READONLY_VIRTUAL_TOOLS = [
   BATCH_GET_FILES_TOOL,
   GET_FAILED_CI_SUMMARY_TOOL,
   GET_ISSUE_FULL_CONTEXT_TOOL,
   GET_PR_FULL_CONTEXT_TOOL,
+  GET_REVIEW_LOOP_CONFIG_TOOL,
   LIST_BRANCHES_TOOL,
   LIST_DIRECTORY_TOOL,
   LIST_ISSUES_TOOL,
