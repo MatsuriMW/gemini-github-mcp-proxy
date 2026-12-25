@@ -1082,6 +1082,59 @@ export function runBinary(binary, args, { cwd, timeoutMs = resolveTimeoutMs() } 
   });
 }
 
+const REST_MERGE_PATH_RE = /^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/merge$/;
+
+export function detectMergeTarget(validation) {
+  if (!validation?.ok) return null;
+  if (validation.protocol === "graphql") {
+    const cleaned = String(validation.body?.query ?? "").replace(/#[^\n]*/g, "");
+    if (/\bmergePullRequest\b/.test(cleaned)) {
+      return { protocol: "graphql", repo: "", pr: "" };
+    }
+    return null;
+  }
+  if (validation.method === "PUT" && validation.url) {
+    try {
+      const parsed = new URL(validation.url);
+      const match = REST_MERGE_PATH_RE.exec(parsed.pathname);
+      if (match) {
+        return { protocol: "rest", repo: match[1], pr: match[2] };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function runOptionalMergeGate(target, env = process.env, execFn = execFileSync) {
+  const gateCmd = String(env?.GH_LOCAL_MERGE_GATE_CMD ?? "").trim();
+  if (!gateCmd || !target) return { ok: true };
+  try {
+    const args =
+      target.protocol === "rest" && target.repo && target.pr
+        ? ["check", "--repo", target.repo, "--pr", String(target.pr)]
+        : ["check-graphql-merge"];
+    execFn(gateCmd, args, {
+      encoding: "utf8",
+      timeout: 20_000,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...env },
+    });
+    return { ok: true };
+  } catch (error) {
+    const stderr =
+      error && typeof error === "object" && "stderr" in error
+        ? String(error.stderr ?? "").trim()
+        : "";
+    const detail = stderr || (error instanceof Error ? error.message : String(error));
+    return {
+      ok: false,
+      reason: `Merge blocked by GH_LOCAL_MERGE_GATE_CMD:\n${detail}`,
+    };
+  }
+}
+
 async function runGitHubApi(argsObj = {}, mode = "read") {
   const validation = validateGitHubApiArgs(argsObj, mode);
   if (!validation.ok) {
@@ -1089,6 +1142,19 @@ async function runGitHubApi(argsObj = {}, mode = "read") {
       isError: true,
       content: [{ type: "text", text: validation.reason }],
     };
+  }
+
+  if (mode === "write") {
+    const mergeTarget = detectMergeTarget(validation);
+    if (mergeTarget) {
+      const gateResult = runOptionalMergeGate(mergeTarget);
+      if (!gateResult.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: gateResult.reason }],
+        };
+      }
+    }
   }
 
   const token = resolveCachedProcessToken();

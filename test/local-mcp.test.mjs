@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildTools,
   decodeGhKeychainValue,
+  detectMergeTarget,
   formatOutput,
   handleRpcMessage,
   isStrictConfirm,
@@ -12,6 +13,7 @@ import {
   resolveGitHubToken,
   resolveTimeoutMs,
   runBinary,
+  runOptionalMergeGate,
   SERVER_INFO,
   stripAnsi,
   validateGitFetchArgs,
@@ -496,5 +498,62 @@ describe("Subprocess and timeout handling", () => {
     );
     expect(result.ok).toBe(false);
     expect(result.stderr).toContain("Command timed out after 100ms");
+  });
+});
+
+describe("Optional external merge gate", () => {
+  it("detects REST PR merge and GraphQL mergePullRequest mutations", () => {
+    const rest = validateGitHubApiArgs(
+      { method: "PUT", path: "/repos/acme/app/pulls/12/merge" },
+      "write",
+    );
+    expect(detectMergeTarget(rest)).toEqual({
+      protocol: "rest",
+      repo: "acme/app",
+      pr: "12",
+    });
+
+    const gql = validateGitHubApiArgs(
+      {
+        protocol: "graphql",
+        graphql_query: "mutation { mergePullRequest(input: { pullRequestId: \"X\" }) { clientMutationId } }",
+      },
+      "write",
+    );
+    expect(detectMergeTarget(gql)).toEqual({
+      protocol: "graphql",
+      repo: "",
+      pr: "",
+    });
+
+    const comment = validateGitHubApiArgs(
+      { method: "POST", path: "/repos/acme/app/issues/12/comments", body: { body: "ok" } },
+      "write",
+    );
+    expect(detectMergeTarget(comment)).toBeNull();
+  });
+
+  it("blocks merge when GH_LOCAL_MERGE_GATE_CMD exits non-zero and passes when unset or zero", () => {
+    const target = { protocol: "rest", repo: "acme/app", pr: "12" };
+    expect(runOptionalMergeGate(target, {}).ok).toBe(true);
+
+    const passed = runOptionalMergeGate(
+      target,
+      { GH_LOCAL_MERGE_GATE_CMD: "/usr/bin/true" },
+      () => "",
+    );
+    expect(passed.ok).toBe(true);
+
+    const blocked = runOptionalMergeGate(
+      target,
+      { GH_LOCAL_MERGE_GATE_CMD: "/path/to/gate" },
+      () => {
+        const err = new Error("exit 2");
+        err.stderr = "DENIED: unresolved thread";
+        throw err;
+      },
+    );
+    expect(blocked.ok).toBe(false);
+    expect(blocked.reason).toContain("DENIED: unresolved thread");
   });
 });
