@@ -6,6 +6,10 @@ import worker, {
   normalizeGitHubMcpSseLine,
   parseMcpProfile,
 } from "../src/index";
+import {
+  extractManagedReviewLoopRepos,
+  validateManagedPrReviewWrite,
+} from "../src/review-stamp-guard";
 
 const env = {
   GITHUB_PAT: "test-pat",
@@ -3254,5 +3258,247 @@ describe("Gemini GitHub MCP proxy", () => {
     );
     expect(multiProto.isError).toBe(true);
     expect(multiProto.data.error).toBe("unknown_profile");
+  });
+
+  it("extracts managed review-loop repos from both pr_scopes and repos arrays", () => {
+    expect([...extractManagedReviewLoopRepos(undefined)]).toEqual([]);
+    expect([...extractManagedReviewLoopRepos("{bad-json")]).toEqual([]);
+    expect([...extractManagedReviewLoopRepos('["not-object"]')]).toEqual([]);
+
+    const flat = JSON.stringify({
+      pr_scopes: ["repo:Octocat/Flat-Scope", "  octocat/plain-scope  ", "invalid"],
+      repos: ["Octocat/Flat-Repos"],
+    });
+    expect([...extractManagedReviewLoopRepos(flat)].sort()).toEqual([
+      "octocat/flat-repos",
+      "octocat/flat-scope",
+      "octocat/plain-scope",
+    ]);
+
+    const multi = JSON.stringify({
+      default_profile: "primary",
+      profiles: {
+        primary: { pr_scopes: ["repo:octocat/demo-repo"] },
+        secondary: { repos: ["octocat/second-repo"] },
+      },
+    });
+    expect([...extractManagedReviewLoopRepos(multi)].sort()).toEqual([
+      "octocat/demo-repo",
+      "octocat/second-repo",
+    ]);
+  });
+
+  it("blocks non-canonical PR reviews before forwarding upstream while allowing drafts and unmanaged repos", async () => {
+    const shaA = "a".repeat(40);
+    const shaB = "b".repeat(40);
+    const multiRaw = JSON.stringify({
+      default_profile: "primary",
+      profiles: {
+        primary: { pr_scopes: ["repo:octocat/demo-repo"] },
+        secondary: { repos: ["octocat/second-repo"] },
+      },
+    });
+
+    // Direct unit checks for alternate tool names
+    expect(
+      validateManagedPrReviewWrite(
+        "submit_pending_pull_request_review",
+        { owner: "octocat", repo: "demo-repo", pullNumber: 7, body: "LGTM" },
+        multiRaw,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateManagedPrReviewWrite(
+        "create_pull_request_review",
+        { owner: "octocat", repo: "demo-repo", pull_number: 7, event: "COMMENT", body: "LGTM" },
+        multiRaw,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateManagedPrReviewWrite(
+        "create_pull_request_review",
+        { owner: "octocat", repo: "demo-repo", pull_number: 7, body: "" },
+        multiRaw,
+      ).ok,
+    ).toBe(true);
+
+    const { clientId, clientSecret } = await registerClient();
+    const verifier = "test-verifier-review-stamp-guard-123456";
+    const code = await authorizeCode(clientId, verifier);
+    const token = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: verifier,
+        client_id: clientId,
+        client_secret: clientSecret,
+      }),
+    });
+    const accessToken = ((await token.json()) as { access_token: string }).access_token;
+
+    const upstreamFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 99,
+          result: { content: [{ type: "text", text: "ok" }], isError: false },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", upstreamFetch);
+
+    const invokeWrite = async (
+      args: Record<string, unknown>,
+      overrides: Partial<TestEnv> = { REVIEW_LOOP_CONFIG_JSON: multiRaw },
+    ) => {
+      const res = await call(
+        "/mcp/dev",
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${accessToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 99,
+            method: "tools/call",
+            params: { name: "pull_request_review_write", arguments: args },
+          }),
+        },
+        overrides,
+      );
+      const body = (await res.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      return { isError: body.result.isError, text: body.result.content[0].text };
+    };
+
+    try {
+      const canonicalBody =
+        `Review: approved\nReviewer: Gemini App (test) @ ${shaA.slice(0, 8)}\n\nLooks good.\n\n` +
+        `<!-- gemini-app-pr-review: repo=octocat/demo-repo pr=23 head_sha=${shaA} -->`;
+
+      // 1. Missing Review: line (submit_pending) -> blocked locally, zero upstream call
+      const noVerdict = await invokeWrite({
+        method: "submit_pending",
+        owner: "octocat",
+        repo: "demo-repo",
+        pullNumber: 23,
+        body: `Looks good.\n<!-- gemini-app-pr-review: repo=octocat/demo-repo pr=23 head_sha=${shaA} -->`,
+      });
+      expect(noVerdict.isError).toBe(true);
+      expect(noVerdict.text).toContain("Missing required verdict line");
+
+      // 2. Missing trailing stamp (create with event) -> blocked locally
+      const noStamp = await invokeWrite({
+        method: "create",
+        owner: "octocat",
+        repo: "second-repo",
+        pullNumber: 12,
+        event: "COMMENT",
+        body: "Review: approved\nAll good.",
+      });
+      expect(noStamp.isError).toBe(true);
+      expect(noStamp.text).toContain("Missing required trailing stamp");
+
+      // 3. Mismatched repo / pr / commitID in stamp -> blocked locally
+      const mismatched = await invokeWrite({
+        method: "create",
+        owner: "octocat",
+        repo: "demo-repo",
+        pullNumber: 23,
+        event: "COMMENT",
+        commitID: shaB,
+        body: canonicalBody,
+      });
+      expect(mismatched.isError).toBe(true);
+      expect(mismatched.text).toContain("does not match commitID");
+
+      const wrongPr = await invokeWrite({
+        method: "create",
+        owner: "octocat",
+        repo: "demo-repo",
+        pullNumber: 99,
+        event: "COMMENT",
+        body: canonicalBody,
+      });
+      expect(wrongPr.isError).toBe(true);
+      expect(wrongPr.text).toContain("Stamp pr '23' does not match target '99'");
+
+      const wrongRepo = await invokeWrite({
+        method: "create",
+        owner: "octocat",
+        repo: "second-repo",
+        pullNumber: 23,
+        event: "COMMENT",
+        body: canonicalBody,
+      });
+      expect(wrongRepo.isError).toBe(true);
+      expect(wrongRepo.text).toContain("does not match target 'octocat/second-repo'");
+
+      expect(upstreamFetch).not.toHaveBeenCalled();
+
+      // 4. Valid canonical submission -> forwarded upstream
+      const valid = await invokeWrite({
+        method: "create",
+        owner: "octocat",
+        repo: "demo-repo",
+        pullNumber: 23,
+        event: "COMMENT",
+        commitID: shaA,
+        body: canonicalBody,
+      });
+      expect(valid.isError).toBe(false);
+      expect(upstreamFetch).toHaveBeenCalledTimes(1);
+
+      // 5. PENDING draft creation (no event) & delete_pending -> forwarded upstream
+      const draft = await invokeWrite({
+        method: "create",
+        owner: "octocat",
+        repo: "demo-repo",
+        pullNumber: 23,
+        body: "",
+      });
+      expect(draft.isError).toBe(false);
+      const del = await invokeWrite({
+        method: "delete_pending",
+        owner: "octocat",
+        repo: "demo-repo",
+        pullNumber: 23,
+      });
+      expect(del.isError).toBe(false);
+
+      // 6. Unmanaged repo -> freeform body forwarded upstream
+      const unmanaged = await invokeWrite({
+        method: "create",
+        owner: "octocat",
+        repo: "unmanaged-repo",
+        pullNumber: 5,
+        event: "COMMENT",
+        body: "Freeform human comment",
+      });
+      expect(unmanaged.isError).toBe(false);
+
+      // 7. REVIEW_LOOP_CONFIG_JSON unset -> freeform body forwarded upstream
+      const unset = await invokeWrite(
+        {
+          method: "create",
+          owner: "octocat",
+          repo: "demo-repo",
+          pullNumber: 23,
+          event: "COMMENT",
+          body: "Freeform without config",
+        },
+        {},
+      );
+      expect(unset.isError).toBe(false);
+      expect(upstreamFetch).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

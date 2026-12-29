@@ -45,6 +45,7 @@ import {
   WORKER_VERSION,
 } from "./types";
 import { fetchUpstreamWithResilience } from "./upstream";
+import { validateManagedPrReviewWrite } from "./review-stamp-guard";
 import {
   handleCheckRunsActionsFallback,
   handlePromptsGet,
@@ -432,6 +433,34 @@ async function proxyMcp(
 
   const localResp = await dispatchLocalRpc();
   if (localResp) return finishLocal(localResp);
+
+  if (
+    rpcRequest?.method === "tools/call" &&
+    isRecord(rpcRequest.params) &&
+    toolName
+  ) {
+    const toolArgs = isRecord(rpcRequest.params.arguments)
+      ? rpcRequest.params.arguments
+      : {};
+    const guard = validateManagedPrReviewWrite(
+      toolName,
+      toolArgs,
+      env.REVIEW_LOOP_CONFIG_JSON,
+    );
+    if (!guard.ok) {
+      logMcpTelemetry({
+        traceId,
+        profile: profile.resourcePath,
+        method: rpcMethod,
+        tool: toolName,
+        status: 200,
+        startedAt,
+      });
+      return finishLocal(
+        toolJsonResult(rpcRequest.id, guard.error, true, sessionHeaders),
+      );
+    }
+  }
 
   const upstreamUrl = env.UPSTREAM_MCP_URL || DEFAULT_UPSTREAM_MCP_URL;
   const upstreamHeaders = new Headers({ authorization: `Bearer ${env.GITHUB_PAT}` });
